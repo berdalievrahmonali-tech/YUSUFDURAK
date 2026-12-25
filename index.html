@@ -125,7 +125,7 @@ function settle(g){
 </script>
 <script id="ui">
 const app=document.getElementById('app');
-const PREFIX='durak-uz-v1-';
+const PREFIX='durak-uz-v2-';
 const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const token=store.get('durakToken')||Math.random().toString(36).slice(2);store.set('durakToken',token);
@@ -151,12 +151,77 @@ function home(){
 function say(t){note=t;const e=document.getElementById('msg');if(e)e.textContent=t;}
 function reset(t){clearTimeout(timer);clearTimeout(botTimer);busy=false;if(peer)peer.destroy();peer=null;view=null;game=null;players=[];note=t;home();}
 
-/* PeerJS: bitta manba ishlamasa, keyingisi sinab ko'riladi */
-const CDN=['https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js','https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js','https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'];
+/* Ulanish: telefonlar server (MQTT) orqali bog'lanadi */
+const CDN=['https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js','https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js'];
+const BROKER='wss://broker.emqx.io:8084/mqtt';
 function loadPeer(i=0){
-  if(window.Peer)return Promise.resolve();
+  if(window.mqtt)return Promise.resolve();
   if(i>=CDN.length)return Promise.reject();
   return new Promise((ok,no)=>{const e=document.createElement('script');e.src=CDN[i];e.onload=ok;e.onerror=no;document.head.appendChild(e);}).catch(()=>loadPeer(i+1));
+}
+function emitter(o){
+  const h={};
+  o.on=(e,f)=>{(h[e]=h[e]||[]).push(f);};
+  o.once=(e,f)=>{let done=false;o.on(e,x=>{if(!done){done=true;f(x);}});};
+  o.emit=(e,x)=>(h[e]||[]).slice().forEach(f=>f(x));
+  return o;
+}
+const rid=()=>Math.random().toString(36).slice(2,10);
+class Peer{
+  constructor(id){
+    emitter(this);this.destroyed=false;this.conns={};this.client=null;this.bye=null;
+    if(id)this.listen(id);else setTimeout(()=>this.emit('open'),0);
+  }
+  listen(id){
+    let opened=false;
+    const cl=this.client=mqtt.connect(BROKER,{reconnectPeriod:2000,will:{topic:id+'/all',payload:'{"t":"close"}',qos:1}});
+    const out=(c,m)=>cl.publish(id+'/c/'+c,JSON.stringify(m),{qos:1});
+    this.bye=()=>cl.publish(id+'/all','{"t":"close"}',{qos:1});
+    cl.on('connect',()=>cl.subscribe(id+'/h',{qos:1},err=>{
+      if(err)return this.emit('error',{type:'server'});
+      if(!opened){opened=true;this.emit('open');}
+    }));
+    cl.on('message',(t,buf)=>{
+      let m;try{m=JSON.parse(buf.toString());}catch(e){return;}
+      let conn=this.conns[m.c];
+      if(m.t==='open'){
+        if(!conn){
+          conn=this.conns[m.c]=emitter({open:true});
+          conn.send=d=>out(m.c,{t:'data',d});
+          this.emit('connection',conn);
+        }
+        out(m.c,{t:'ok'});
+      }else if(conn&&m.t==='data')conn.emit('data',m.d);
+      else if(conn&&m.t==='close'){conn.open=false;delete this.conns[m.c];conn.emit('close');}
+    });
+    cl.on('error',()=>{if(!opened)this.emit('error',{type:'server'});});
+  }
+  connect(id){
+    if(this.client)this.client.end(true);
+    const c=rid(),conn=emitter({open:false});
+    const cl=this.client=mqtt.connect(BROKER,{reconnectPeriod:0,will:{topic:id+'/h',payload:JSON.stringify({c,t:'close'}),qos:1}});
+    const out=m=>cl.publish(id+'/h',JSON.stringify({c,...m}),{qos:1});
+    const live=()=>!this.destroyed&&this.client===cl;
+    conn.send=d=>out({t:'data',d});
+    this.bye=()=>out({t:'close'});
+    const wait=setTimeout(()=>{if(live()&&!conn.open)this.emit('error',{type:'peer-unavailable'});},9000);
+    const lost=()=>{if(live()&&conn.open){conn.open=false;conn.emit('close');}};
+    cl.on('connect',()=>cl.subscribe([id+'/c/'+c,id+'/all'],{qos:1},()=>out({t:'open'})));
+    cl.on('message',(t,buf)=>{
+      if(!live())return;
+      let m;try{m=JSON.parse(buf.toString());}catch(e){return;}
+      if(m.t==='ok'&&!conn.open){conn.open=true;clearTimeout(wait);conn.emit('open');}
+      else if(m.t==='data')conn.emit('data',m.d);
+      else if(m.t==='close')lost();
+    });
+    cl.on('close',lost);
+    return conn;
+  }
+  reconnect(){}
+  destroy(){
+    this.destroyed=true;
+    if(this.client){if(this.bye)this.bye();this.client.end();}
+  }
 }
 const BLOCKED="Onlayn ulanish ishlamadi. Faylni xostingga joylab, havolani Chrome yoki Safari'da oching. Hozircha bot bilan o'ynashingiz mumkin.";
 function online(start){

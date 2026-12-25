@@ -135,7 +135,7 @@ const myName=()=>{const v=document.getElementById('name').value.trim().slice(0,1
 function home(){
   const invite=location.hash.slice(1).toUpperCase();
   app.innerHTML=`<div class="hero"><div class="fan">${[8,17,26,35].map(c=>card(c)).join('')}</div>
-  <h1>DURAK</h1><div class="muted">36 karta · do'stlar yoki botlar bilan</div></div>
+  <h1>DURAK</h1><div class="muted">36 karta · do'stlar yoki botlar bilan · v3</div></div>
   <p id="msg">${esc(note)}</p>
   <div class="box"><input id="name" placeholder="Ismingiz" maxlength="14" value="${esc(store.get('durakName')||'')}" style="margin:0"></div>
   <div class="box"><h2>🤖 Botga qarshi (internetsiz)</h2><div class="row"><select id="bots"><option value="1">1 ta bot</option><option value="2">2 ta bot</option><option value="3">3 ta bot</option></select><button id="solo" style="flex:1">O'ynash</button></div></div>
@@ -153,7 +153,7 @@ function reset(t){clearTimeout(timer);clearTimeout(botTimer);busy=false;if(peer)
 
 /* Ulanish: telefonlar server (MQTT) orqali bog'lanadi */
 const CDN=['https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js','https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js'];
-const BROKER='wss://broker.emqx.io:8084/mqtt';
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081'];
 function loadPeer(i=0){
   if(window.mqtt)return Promise.resolve();
   if(i>=CDN.length)return Promise.reject();
@@ -168,14 +168,15 @@ function emitter(o){
 }
 const rid=()=>Math.random().toString(36).slice(2,10);
 class Peer{
-  constructor(id){
+  constructor(id,url){
     emitter(this);this.destroyed=false;this.conns={};this.client=null;this.bye=null;
-    if(id)this.listen(id);else setTimeout(()=>this.emit('open'),0);
+    if(id)this.listen(id,url);else setTimeout(()=>this.emit('open'),0);
   }
-  listen(id){
+  listen(id,url){
     let opened=false;
-    const cl=this.client=mqtt.connect(BROKER,{reconnectPeriod:2000,will:{topic:id+'/all',payload:'{"t":"close"}',qos:1}});
+    const cl=this.client=mqtt.connect(url,{reconnectPeriod:2000,will:{topic:id+'/all',payload:'{"t":"close"}',qos:1}});
     const out=(c,m)=>cl.publish(id+'/c/'+c,JSON.stringify(m),{qos:1});
+    setTimeout(()=>{if(!opened&&!this.destroyed)this.emit('error',{type:'server'});},6000);
     this.bye=()=>cl.publish(id+'/all','{"t":"close"}',{qos:1});
     cl.on('connect',()=>cl.subscribe(id+'/h',{qos:1},err=>{
       if(err)return this.emit('error',{type:'server'});
@@ -196,10 +197,10 @@ class Peer{
     });
     cl.on('error',()=>{if(!opened)this.emit('error',{type:'server'});});
   }
-  connect(id){
+  connect(id,url){
     if(this.client)this.client.end(true);
     const c=rid(),conn=emitter({open:false});
-    const cl=this.client=mqtt.connect(BROKER,{reconnectPeriod:0,will:{topic:id+'/h',payload:JSON.stringify({c,t:'close'}),qos:1}});
+    const cl=this.client=mqtt.connect(url,{reconnectPeriod:0,will:{topic:id+'/h',payload:JSON.stringify({c,t:'close'}),qos:1}});
     const out=m=>cl.publish(id+'/h',JSON.stringify({c,...m}),{qos:1});
     const live=()=>!this.destroyed&&this.client===cl;
     conn.send=d=>out({t:'data',d});
@@ -223,11 +224,11 @@ class Peer{
     if(this.client){if(this.bye)this.bye();this.client.end();}
   }
 }
-const BLOCKED="Onlayn ulanish ishlamadi. Faylni xostingga joylab, havolani Chrome yoki Safari'da oching. Hozircha bot bilan o'ynashingiz mumkin.";
+const BLOCKED="Serverga ulanib bo'lmadi. Internetni almashtirib (Wi-Fi yoki mobil) qayta urinib ko'ring.";
 function online(start){
   if(busy)return;busy=true;say('Ulanmoqda…');
-  timer=setTimeout(()=>reset(BLOCKED),15000);
-  loadPeer().then(()=>{if(busy)start();}).catch(()=>reset(BLOCKED));
+  timer=setTimeout(()=>reset(BLOCKED+' (vaqt tugadi)'),30000);
+  loadPeer().then(()=>{if(busy)start();}).catch(()=>reset(BLOCKED+' (kutubxona yuklanmadi)'));
 }
 function ready(){clearTimeout(timer);busy=false;}
 
@@ -265,12 +266,12 @@ function runBots(){
 
 /* HOST: o'yin holati faqat shu yerda saqlanadi */
 function host(name){online(()=>openRoom(name));}
-function openRoom(name){
+function openRoom(name,b=0){
   isHost=true;
   const A='ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-  code=Array.from({length:5},()=>A[Math.floor(Math.random()*A.length)]).join('');
+  code='ABC'[b]+Array.from({length:4},()=>A[Math.floor(Math.random()*A.length)]).join('');
   players=[{name,token,conn:null}];
-  peer=new Peer(PREFIX+code);
+  const p=peer=new Peer(PREFIX+code,BROKERS[b]);
   peer.on('open',()=>{ready();note='';broadcast();});
   peer.on('connection',conn=>{
     conn.on('data',m=>onHost(conn,m));
@@ -282,7 +283,12 @@ function openRoom(name){
     });
   });
   peer.on('disconnected',()=>{if(peer&&!peer.destroyed)peer.reconnect();});
-  peer.on('error',e=>{if(!view)reset(BLOCKED+' ('+e.type+')');else say('Aloqa xatosi: '+e.type);});
+  peer.on('error',e=>{
+    if(p!==peer)return;
+    if(view)return say('Aloqa xatosi: '+e.type);
+    p.destroy();
+    if(b+1<BROKERS.length)openRoom(name,b+1);else reset(BLOCKED+' (server javob bermadi)');
+  });
 }
 function onHost(conn,m){
   if(!m||typeof m!=='object')return;
@@ -315,7 +321,7 @@ function enterRoom(c,name){
   isHost=false;code=c;
   peer=new Peer();
   const connect=()=>{
-    hostConn=peer.connect(PREFIX+code,{reliable:true});
+    hostConn=peer.connect(PREFIX+code,BROKERS['ABC'.indexOf(code[0])]||BROKERS[0]);
     hostConn.on('open',()=>hostConn.send({type:'join',name,token}));
     hostConn.on('data',m=>{
       if(m.type==='no')return reset(m.text);
